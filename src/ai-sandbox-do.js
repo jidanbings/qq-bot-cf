@@ -3,47 +3,54 @@ import { providerChat } from './utils/workers-ai.js';
 
 const META = 'meta';
 const FILE_PREFIX = 'file:';
-const LEGACY_KEY = 'sandbox';
 const MAX_FILES = 5000;
 const MAX_FILE_BYTES = 1.9 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
-const MAX_STEPS = 8;
-const MAX_OPS_PER_STEP = 4;
+const MAX_STEPS = 40;
+const MAX_OPS_PER_STEP = 20;
+const MAX_STEP_CHARS = 20000;
+const MAX_ROUND_CHARS = 40000;
 
 export const AIDO_ENV_RULES = `
 
 【沙箱】
-隔离的 Durable Object，只有当前用户的虚拟文件（users/<编号>/）。单文件 ≤1.9MB，总量 ≤1GB，写不下就 WRITE 一次 + APPEND 续写。
+隔离的 Durable Object，只有当前用户的虚拟文件（users/<编号>/）。单文件 ≤1.9MB，总量 ≤1GB。
 只能动文件：不能发消息、不能联网、不能调其他 DO、不能执行命令。路径用相对路径，不要 ..。
 
-操作（写在回复末尾，不会展示给用户）：
+操作语法（写在回复末尾，不会展示给用户）：
 [ENV]{"op":"file.write","path":"a.md","content":"..."}
 [ENV]{"op":"file.read","path":"a.md"}
 [ENV]{"op":"file.list"}
 [ENV]{"op":"file.delete","path":"a.md"}
+[ENV]{"op":"file.send","path":"a.md"}
 [ENV:WRITE path="a.md"]
 ……正文原样写这里，多行不用转义……
 [/ENV]
 [ENV:APPEND path="a.md"]
 ……续写……
 [/ENV]
-[ENV]{"op":"file.send","path":"a.md"}
-超过 300 字必须用 [ENV:WRITE] 块语法，别塞进 JSON 字符串。
-每次最多 ${MAX_OPS_PER_STEP} 个操作；系统回执行结果后你再继续，做完了只给最终答复。
+
+超过 300 字必须用 [ENV:WRITE] 块，别塞进 JSON 字符串。
+每轮最多 ${MAX_OPS_PER_STEP} 个操作，最多 ${MAX_STEPS} 轮。系统会回执行结果，你根据结果继续，做完了只给最终答复。
+**一次能写多少就一次写多少**：别挤牙膏式地一次写一小段，能在同一轮里把多个文件或多个操作一起做完就一起做。
+文件大了就分几次：先 file.write 建头，再 file.append 续写后面几段，单文件上限约 2MB。
+不要在正文里说「已写入」，除非系统回执确认成功。
 
 【发送文件】
-只有用户明确要文件（「发我/给我/发送/下载/附件/打包」）才 file.send；列目录、聊天、改文件都不发。
-要文件时创建完必须 file.send，别只回「已保存」。
-沙箱不支持 zip，遇到打包要求就逐个 file.send 原文件。
-用户要的文件不存在就直说「没有这个文件」，绝不要新建一个只有说明文字的空文件冒充。
+用户明确要文件（发我/给我/发送/下载/附件/打包）时才用 file.send；列目录、聊天、改文件都不发。
+要文件时必须在同一轮或下一轮输出 file.send，别只回「已保存」。
+沙箱不支持 zip，遇到打包要求就逐个 file.send。
+文件不存在就直说，绝不要新建空文件冒充。
 
 【排版】
-可以用 Markdown 表格，但每个格子都要填真实值。路径、大小、修改时间都照抄 file.list / 【当前沙箱】给你的原文，**不要写「暂不可知」「系统未返回」这类占位词**——系统已经把时间给你了。真没有就把那一列去掉。
-表格里不要嵌套反引号，直接写文件名。
+可以用 Markdown 表格，但每个格子填真实值。路径、大小、修改时间照抄 file.list 给你的原文。
 不要用 # 标题、不要用 ** 加粗（QQ 会原样显示星号）。`;
 
 function safePath(p) {
-  const s = String(p || '').replace(/\\/g, '/').trim();
+  const s = String(p || '')
+    .replace(/\\/g, '/')
+    .trim()
+    .replace(/^\.\//, '');
   if (!s || s.startsWith('/') || s.includes('..') || s.length > 120) return null;
   return s;
 }
@@ -67,37 +74,101 @@ function fmtTime(ms) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+function byteLen(s) {
+  return new TextEncoder().encode(String(s ?? '')).length;
+}
+
 function renderFiles(sb) {
-  const paths = Object.keys(sb.files);
+  const paths = Object.keys(sb.files || {});
   if (!paths.length) return '\n\n【当前沙箱】\n文件：（空）';
   const lines = paths.map((p) => {
     const t = fmtTime((sb.fileMeta || {})[p]);
-    const b = Buffer.byteLength(sb.files[p], 'utf8');
-    return `- ${p} ｜ ${b}B${t ? ` ｜ 修改于 ${t}` : ''}`;
+    return `- ${p} ｜ ${byteLen(sb.files[p])}B${t ? ` ｜ 修改于 ${t}` : ''}`;
   });
-  return '\n\n【当前沙箱】\n文件（共 ' + paths.length + ' 个）：\n' + lines.join('\n');
+  return `\n\n【当前沙箱】\n文件（共 ${paths.length} 个）：\n${lines.join('\n')}`;
+}
+
+function tryJsonOp(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  try {
+    const op = JSON.parse(s);
+    if (op && typeof op === 'object' && typeof op.op === 'string') {
+      op.op = normalizeOpName(op.op);
+      return op;
+    }
+  } catch {}
+  const m = /^\{[\s\S]*\}$/.exec(s);
+  if (m) {
+    try {
+      const fixed = s
+        .replace(/,\s*([}\]])/g, '$1')
+        .replace(/'/g, '"')
+        .replace(/\n/g, '\\n');
+      const op = JSON.parse(fixed);
+      if (op && typeof op === 'object' && typeof op.op === 'string') {
+        op.op = normalizeOpName(op.op);
+        return op;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function normalizeOpName(name) {
+  const n = String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^sandbox[./]/, '')
+    .replace(/^file[._]/, 'file.');
+  const map = {
+    write: 'file.write',
+    read: 'file.read',
+    list: 'file.list',
+    delete: 'file.delete',
+    remove: 'file.delete',
+    send: 'file.send',
+    append: 'file.append',
+    'file.write': 'file.write',
+    'file.read': 'file.read',
+    'file.list': 'file.list',
+    'file.delete': 'file.delete',
+    'file.send': 'file.send',
+    'file.append': 'file.append',
+    create: 'file.write',
+    save: 'file.write',
+    cat: 'file.read',
+    ls: 'file.list',
+  };
+  return map[n] || n;
 }
 
 export function parseEnvOps(text) {
   const ops = [];
   const kept = [];
+  const problems = [];
   const lines = String(text || '').split('\n');
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
 
-    const block = /^\[ENV:(WRITE|APPEND)\s+path="([^"]+)"\s*\]$/i.exec(trimmed);
+    const block = /^\[ENV:(WRITE|APPEND)\s+path="([^"]*)"\s*\]$/i.exec(trimmed);
     if (block) {
       const path = block[2];
       const content = [];
       let j = i + 1;
+      let closed = false;
       for (; j < lines.length; j++) {
-        if (lines[j].trim() === '[/ENV]') break;
+        if (lines[j].trim() === '[/ENV]') {
+          closed = true;
+          break;
+        }
         content.push(lines[j]);
       }
-      if (j >= lines.length) {
-        kept.push(line);
+      if (!closed) {
+        problems.push(`[ENV:${block[1]}] path="${path}" 缺少 [/ENV] 结束标记，这一段没有执行`);
+        i = j;
         continue;
       }
       ops.push({
@@ -110,10 +181,11 @@ export function parseEnvOps(text) {
     }
 
     if (trimmed.startsWith('[ENV]')) {
-      try {
-        const op = JSON.parse(trimmed.slice(5).trim());
-        if (op && typeof op.op === 'string') ops.push(op);
-      } catch {
+      const op = tryJsonOp(trimmed.slice(5));
+      if (op) {
+        ops.push(op);
+      } else {
+        problems.push(`这行操作无法解析，没有执行：${trimmed.slice(0, 120)}`);
       }
       continue;
     }
@@ -121,78 +193,85 @@ export function parseEnvOps(text) {
     kept.push(line);
   }
 
-  return { reply: kept.join('\n').trim(), ops: ops.slice(0, MAX_OPS_PER_STEP) };
+  return { reply: kept.join('\n').trim(), ops: ops.slice(0, MAX_OPS_PER_STEP), problems };
 }
 
 function totalBytes(files) {
-  return Object.values(files).reduce((n, s) => n + Buffer.byteLength(s, 'utf8'), 0);
+  return Object.values(files || {}).reduce((n, s) => n + byteLen(s), 0);
+}
+
+function clampContentForWrite(content) {
+  const s = String(content == null ? '' : content);
+  if (byteLen(s) <= MAX_FILE_BYTES) return { ok: true, s };
+  let cut = s.length;
+  while (cut > 0 && byteLen(s.slice(0, cut)) > MAX_FILE_BYTES) {
+    cut = Math.floor(cut * 0.9);
+  }
+  return { ok: false, s: s.slice(0, cut) };
 }
 
 export function applyEnvOps(sb, ops) {
   const results = [];
+  if (!sb.files) sb.files = {};
   for (const op of ops) {
     try {
       if (op.op === 'file.list') {
-        const paths = Object.keys(sb.files);
-        if (!paths.length) {
-          results.push('文件列表：（空）');
-        } else {
-          const lines = paths.map((p) => {
-            const t = fmtTime((sb.fileMeta || {})[p]);
-            const b = Buffer.byteLength(sb.files[p], 'utf8');
-            return `- ${p} ｜ ${b}B${t ? ` ｜ 修改于 ${t}` : ''}`;
-          });
-          results.push(`文件列表（共 ${paths.length} 个）：\n` + lines.join('\n'));
-        }
-      } else if (op.op === 'file.write') {
+        const res = renderFiles(sb).replace(/^\n\n【当前沙箱】\n/, '');
+        results.push(res);
+        continue;
+      }
+
+      if (op.op === 'file.write' || op.op === 'file.append') {
         const p = resolveIn(sb, op.path);
         if (!p) {
-          results.push(`写入失败：非法路径 ${op.path}`);
+          results.push(`写入失败：非法路径 ${JSON.stringify(op.path)}（不要以 / 开头，不要含 ..）`);
           continue;
         }
-        const content = String(op.content == null ? '' : op.content);
-        if (Buffer.byteLength(content, 'utf8') > MAX_FILE_BYTES) {
-          results.push(`写入失败：${p} 超过 ${MAX_FILE_BYTES / 1024}KB`);
+        const isAppend = op.op === 'file.append' && p in sb.files;
+        const raw = String(op.content == null ? '' : op.content);
+        const merged = isAppend ? `${sb.files[p]}\n${raw}` : raw;
+        const fit = clampContentForWrite(merged);
+        if (!fit.ok) {
+          results.push(
+            `写入失败：${p} 内容超过单文件上限 ${Math.round(MAX_FILE_BYTES / 1024)}KB。` +
+              `请拆成多次：先用 file.write 写第一段，再用 file.append 续写后面几段。`
+          );
           continue;
         }
         if (!(p in sb.files) && Object.keys(sb.files).length >= MAX_FILES) {
           results.push(`写入失败：文件数已达上限 ${MAX_FILES}`);
           continue;
         }
-        const next = { ...sb.files, [p]: content };
+        const next = { ...sb.files, [p]: fit.s };
         if (totalBytes(next) > MAX_TOTAL_BYTES) {
-          results.push(`写入失败：沙箱总量超过 ${MAX_TOTAL_BYTES / 1024}KB`);
+          results.push(`写入失败：沙箱总量超过上限`);
           continue;
         }
         sb.files = next;
-        results.push(`已写入 ${p}（${Buffer.byteLength(content, 'utf8')}B）`);
-      } else if (op.op === 'file.append') {
-        const p = resolveIn(sb, op.path);
-        if (!p) {
-          results.push(`追加失败：非法路径 ${op.path}`);
-          continue;
-        }
-        const add = String(op.content == null ? '' : op.content);
-        const merged = (sb.files[p] || '') + (sb.files[p] ? '\n' : '') + add;
-        if (Buffer.byteLength(merged, 'utf8') > MAX_FILE_BYTES) {
-          results.push(`追加失败：${p} 超过 ${MAX_FILE_BYTES / 1024}KB`);
-          continue;
-        }
-        const nextAppend = { ...sb.files, [p]: merged };
-        if (totalBytes(nextAppend) > MAX_TOTAL_BYTES) {
-          results.push(`追加失败：沙箱总量超过 ${MAX_TOTAL_BYTES / 1024}KB`);
-          continue;
-        }
-        sb.files = nextAppend;
-        results.push(`已追加 ${p}（现在 ${Buffer.byteLength(merged, 'utf8')}B）`);
-      } else if (op.op === 'file.read') {
+        results.push(
+          isAppend
+            ? `已追加 ${p}（现在 ${byteLen(fit.s)}B）`
+            : `已写入 ${p}（${byteLen(fit.s)}B）`
+        );
+        continue;
+      }
+
+      if (op.op === 'file.read') {
         const p = resolveIn(sb, op.path);
         if (!p || !(p in sb.files)) {
-          results.push(`读取失败：${op.path} 不存在`);
+          results.push(`读取失败：${op.path} 不存在。可以先 file.list 看看有哪些文件。`);
           continue;
         }
-        results.push(`${p} 的内容：\n${sb.files[p]}`);
-      } else if (op.op === 'file.delete') {
+        const body = sb.files[p];
+        results.push(
+          body.length > MAX_STEP_CHARS
+            ? `${p} 的内容（前 ${MAX_STEP_CHARS} 字，共 ${body.length} 字）：\n${body.slice(0, MAX_STEP_CHARS)}`
+            : `${p} 的内容：\n${body}`
+        );
+        continue;
+      }
+
+      if (op.op === 'file.delete') {
         const p = resolveIn(sb, op.path);
         if (!p || !(p in sb.files)) {
           results.push(`删除失败：${op.path} 不存在`);
@@ -200,11 +279,17 @@ export function applyEnvOps(sb, ops) {
         }
         delete sb.files[p];
         results.push(`已删除 ${p}`);
-      } else {
-        results.push(`不支持的沙箱操作：${op.op}（只允许 file.write / file.read / file.list / file.delete）`);
+        continue;
       }
+
+      if (op.op === 'file.send') {
+        results.push(`__SEND__:${op.path || ''}`);
+        continue;
+      }
+
+      results.push(`不支持的操作：${op.op}（可用：file.write / file.append / file.read / file.list / file.delete / file.send）`);
     } catch (e) {
-      results.push(`操作失败：${e.message}`);
+      results.push(`操作失败：${e && e.message}`);
     }
   }
   return results;
@@ -220,26 +305,9 @@ export class AiDO {
     const meta = (await this.state.storage.get(META)) || {};
     const files = {};
     try {
-      const list = await this.state.storage.list({ prefix: FILE_PREFIX });
+      const list = await this.state.storage.list({ prefix: FILE_PREFIX, limit: MAX_FILES });
       for (const [k, v] of list) files[k.slice(FILE_PREFIX.length)] = String(v);
-    } catch {
-    }
-    if (!Object.keys(files).length) {
-      try {
-        const legacy = await this.state.storage.get(LEGACY_KEY);
-        if (legacy && typeof legacy === 'object' && legacy.files) {
-          for (const [p, v] of Object.entries(legacy.files)) files[p] = String(v);
-          await this.state.storage.put(META, {
-            owner: legacy.owner || '',
-            runs: legacy.runs || 0,
-            updatedAt: legacy.updatedAt || Date.now(),
-            log: legacy.log || [],
-          });
-          await this.state.storage.delete(LEGACY_KEY);
-        }
-      } catch {
-      }
-    }
+    } catch {}
     const fileMeta = meta.fileMeta && typeof meta.fileMeta === 'object' ? meta.fileMeta : {};
     return {
       files,
@@ -266,7 +334,9 @@ export class AiDO {
         fileMeta[p] = sb.updatedAt;
       }
     }
-    const dels = Object.keys(prev).filter((p) => !(p in sb.files)).map((p) => FILE_PREFIX + p);
+    const dels = Object.keys(prev)
+      .filter((p) => !(p in sb.files))
+      .map((p) => FILE_PREFIX + p);
     for (const k of Object.keys(fileMeta)) {
       if (!(k in sb.files)) delete fileMeta[k];
     }
@@ -288,7 +358,8 @@ export class AiDO {
     return withRetry(
       () =>
         providerChat(this.env, provider, messages, {
-          temperature: provider.temperature === '' || provider.temperature == null ? 0.6 : Number(provider.temperature),
+          temperature:
+            provider.temperature === '' || provider.temperature == null ? 0.6 : Number(provider.temperature),
           timeout: 180000,
         }),
       {
@@ -299,11 +370,25 @@ export class AiDO {
     );
   }
 
+  envUsageReport(sb, ops, results) {
+    const list = [];
+    if (ops.length) {
+      list.push(`本轮执行了 ${ops.length} 个操作：`);
+      for (let i = 0; i < ops.length; i++) {
+        const r = String(results[i] || '').replace(/^__SEND__:/, '已加入发送队列：');
+        list.push(`- ${ops[i].op} ${ops[i].path ? ops[i].path + ' → ' : ''}${r.split('\n')[0]}`);
+      }
+    }
+    list.push(renderFiles(sb).trim());
+    return list.join('\n');
+  }
+
   async run({ task, systemPrompt, providers, scope, kind, owner }) {
     const sb = await this.load();
     if (owner) sb.owner = String(owner).slice(0, 32);
     if (scope) sb.scope = String(scope).slice(0, 120);
     if (kind) sb.kind = String(kind).slice(0, 16);
+
     const basePrompt = String(systemPrompt || '') + AIDO_ENV_RULES + renderFiles(sb);
     const messages = [
       { role: 'system', content: basePrompt },
@@ -312,9 +397,10 @@ export class AiDO {
 
     let reply = '';
     let steps = 0;
-    const sendQueue = [];
     let lastErr = null;
     let usedProvider = null;
+    const sendQueue = [];
+
     for (; steps < MAX_STEPS; steps++) {
       let raw = null;
       for (const provider of providers || []) {
@@ -328,14 +414,26 @@ export class AiDO {
       }
       if (!raw) return { error: `全部 AI 调用失败：${lastErr ? lastErr.message : '未配置 AI'}` };
 
-      const { reply: text, ops } = parseEnvOps(raw);
+      const { reply: text, ops, problems } = parseEnvOps(raw);
       if (text) reply = text;
-      if (!ops.length) break;
+
+      if (!ops.length) {
+        if (problems.length && steps + 1 < MAX_STEPS) {
+          messages.push({ role: 'assistant', content: raw.slice(0, MAX_ROUND_CHARS) });
+          messages.push({
+            role: 'user',
+            content: `你上一轮的操作有问题，没有执行：\n${problems.join('\n')}\n请重新输出正确的 [ENV] 操作。`,
+          });
+          continue;
+        }
+        break;
+      }
 
       const sendOps = ops.filter((o) => o.op === 'file.send');
       const otherOps = ops.filter((o) => o.op !== 'file.send');
       const before = { ...sb.files };
-      const results = applyEnvOps(sb, otherOps);
+      const results = applyEnvOps(sb, [...otherOps, ...sendOps].filter((o) => o.op !== 'file.send'));
+
       for (const op of sendOps) {
         const p = resolveIn(sb, op.path);
         if (!p || !(p in sb.files)) {
@@ -344,30 +442,36 @@ export class AiDO {
           results.push('发送失败：一次最多 50 个文件');
         } else if (!sendQueue.includes(p)) {
           sendQueue.push(p);
-          results.push(`已加入发送队列：${p}（系统会把它作为附件发出）`);
+          results.push(`已加入发送队列：${p}`);
+        } else {
+          results.push(`${p} 已经在发送队列里了`);
         }
       }
+
       await this.save(sb, before);
-      messages.push({ role: 'assistant', content: raw });
+
+      if (problems.length) results.push(...problems);
+
+      messages.push({ role: 'assistant', content: raw.slice(0, MAX_ROUND_CHARS) });
       messages.push({
         role: 'user',
         content:
-          '执行结果：\n' +
-          results.join('\n') +
-          '\n如果任务已完成，请直接给最终答复（不要再输出 [ENV]）；否则继续输出需要的 [ENV] 操作。',
+          this.envUsageReport(sb, ops, results) +
+          '\n\n任务完成就直接给最终答复（不要再输出 [ENV]）；没完成就继续输出需要的 [ENV] 操作。',
       });
     }
 
-    const wantsSend = /(发我|发给我|发一下|发过来|发送|给我|附件|下载|传给我|导出|打包|zip)/i.test(String(task || ''));
-    if (!wantsSend && sendQueue.length) {
-      sendQueue.length = 0;
-    }
-
     sb.runs += 1;
-    sb.log.push({ task: String(task).slice(0, 120), reply: String(reply).slice(0, 160), at: Date.now(), steps: steps + 1 });
+    sb.log.push({
+      task: String(task).slice(0, 120),
+      reply: String(reply).slice(0, 160),
+      at: Date.now(),
+      steps: steps + 1,
+    });
     if (sb.log.length > 20) sb.log.shift();
     await this.save(sb, {});
     await this.syncIndex(scope, kind, sb, task);
+
     return {
       reply: reply || '（任务处理完了，但没有给出正文）',
       steps: steps + 1,
@@ -391,9 +495,8 @@ export class AiDO {
   async syncIndex(scope, kind, sb, lastTask, { keepUpdatedAt = false } = {}) {
     try {
       if (!scope || !this.env || !this.env.DB) return;
-      const { getSandbox } = await import('./db.js');
+      const { getSandbox, upsertSandbox } = await import('./db.js');
       const prev = keepUpdatedAt ? await getSandbox(this.env, scope).catch(() => null) : null;
-      const { upsertSandbox } = await import('./db.js');
       await upsertSandbox(this.env, {
         scope,
         kind,
@@ -412,12 +515,13 @@ export class AiDO {
     return {
       files: Object.keys(sb.files).map((p) => ({
         path: p,
-        bytes: Buffer.byteLength(sb.files[p], 'utf8'),
+        bytes: byteLen(sb.files[p]),
         updatedAt: Number((sb.fileMeta || {})[p]) || sb.updatedAt || 0,
         content: sb.files[p].slice(0, 4000),
       })),
       runs: sb.runs,
       updatedAt: sb.updatedAt,
+      log: sb.log.slice(-10),
     };
   }
 
@@ -429,13 +533,12 @@ export class AiDO {
     const target = resolveIn(sb, String(path || base));
     if (!target) return { error: '非法文件名' };
     const text = String(content == null ? '' : content);
-    if (Buffer.byteLength(text, 'utf8') > MAX_FILE_BYTES) {
-      return { error: `文件超过 ${Math.round(MAX_FILE_BYTES / 1024)}KB` };
-    }
+    const fit = clampContentForWrite(text);
+    if (!fit.ok) return { error: `文件超过单文件上限 ${Math.round(MAX_FILE_BYTES / 1024)}KB` };
     if (!(target in sb.files) && Object.keys(sb.files).length >= MAX_FILES) {
       return { error: `文件数已达上限 ${MAX_FILES}` };
     }
-    const next = { ...sb.files, [target]: text };
+    const next = { ...sb.files, [target]: fit.s };
     if (totalBytes(next) > MAX_TOTAL_BYTES) return { error: '沙箱总量已满' };
     const before = { ...sb.files };
     sb.files = next;
@@ -444,7 +547,7 @@ export class AiDO {
     if (kind) sb.kind = String(kind).slice(0, 16);
     await this.save(sb, before);
     await this.syncIndex(sb.scope || '', sb.kind || '', sb, sb.lastTask || '');
-    return { ok: true, path: target, bytes: Buffer.byteLength(text, 'utf8') };
+    return { ok: true, path: target, bytes: byteLen(fit.s) };
   }
 
   async readFile(path) {
@@ -455,9 +558,8 @@ export class AiDO {
       if (!p) continue;
       try {
         const v = await this.state.storage.get(FILE_PREFIX + p);
-        if (typeof v === 'string') return { path: p, content: v, bytes: Buffer.byteLength(v, 'utf8') };
-      } catch {
-      }
+        if (typeof v === 'string') return { path: p, content: v, bytes: byteLen(v) };
+      } catch {}
     }
     return { error: '文件不存在' };
   }
@@ -467,10 +569,8 @@ export class AiDO {
       const list = await this.state.storage.list({ prefix: FILE_PREFIX });
       const keys = [...list.keys()];
       if (keys.length) await this.state.storage.delete(keys);
-    } catch {
-    }
+    } catch {}
     await this.state.storage.delete(META);
-    await this.state.storage.delete(LEGACY_KEY).catch?.(() => {});
     return { ok: true };
   }
 
@@ -487,6 +587,7 @@ export class AiDO {
       if (url.pathname === '/reset') return Response.json(await this.reset());
       return new Response('not found', { status: 404 });
     } catch (e) {
+      console.warn('[AIDO] fetch error:', e && e.message);
       return Response.json({ error: String((e && e.message) || e) }, { status: 500 });
     }
   }
