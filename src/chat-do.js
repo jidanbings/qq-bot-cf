@@ -2,13 +2,14 @@ import { withRetry } from './utils/retry.js';
 import { providerSupportsVision } from './utils/vision.js';
 import { providerChat } from './utils/workers-ai.js';
 import {
+  recall,
   listTopics,
-  writeTopic,
-  memoryContext,
-  parseMemoryMarkers,
-  stripMemoryMarkers,
-  sanitizeTopic,
-  MEMORY_ALWAYS,
+  buildMemoryContext,
+  rememberFact,
+  forgetFacts,
+  stripTrailingMarkerNoise,
+  needsFollowup,
+  memoryToolSpec,
 } from './utils/memory-store.js';
 import { contextWindowOf, DEFAULT_CONTEXT_WINDOW } from './utils/context-window.js';
 
@@ -20,6 +21,7 @@ const CHARS_PER_TOKEN = 1.6;
 const KEEP_RECENT = 12;
 const MIN_COMPACT_CHARS = 8000;
 const COMPACT_COOLDOWN_MS = 5 * 60 * 1000;
+const MAX_TOOL_ROUNDS = 3;
 
 const SUMMARY_SECTIONS = [
   ['goal', '当前目标'],
@@ -30,13 +32,96 @@ const SUMMARY_SECTIONS = [
   ['open', '未解决的问题'],
 ];
 
-const MEMORY_NUDGE =
-  '\n\n【记忆】你有一份长期记忆，按主题存成小卡片（profile / preferences / projects / people / events / notes 等）。' +
-  '\n- 需要回想细节时，可以输出 [RECALL] 主题名 让系统把那张卡片展开给你。' +
-  '\n- 遇到值得长期记住的事（用户偏好、身份、长期项目、重要日期、明确要求你记住的内容），' +
-  '在回复末尾单独一行写 [REMEMBER] 主题 | 一句话内容，系统会存进记忆。' +
-  '\n- 只记稳定的、以后还用得上的信息；一次性的闲聊、临时情绪不要记。' +
-  '\n- 这两个标记都只给系统看，不要向用户解释它们。';
+const MEMORY_NUDGE = '\n\n【记忆】你可以用工具管理长期记忆，不需要向用户解释这些工具。' + memoryToolSpec();
+
+const MEMORY_TOOLS = new Set(['remember', 'recall', 'forget']);
+
+function findToolCall(raw) {
+  const s = String(raw ?? '');
+  const idx = s.indexOf('[TOOL]');
+  if (idx < 0) return '';
+  const tail = s.slice(idx);
+  const start = tail.indexOf('{');
+  if (start < 0) return '';
+
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = start; i < tail.length; i++) {
+    const ch = tail[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return '[TOOL]' + tail.slice(start, i + 1);
+    }
+  }
+  return '';
+}
+
+function tryParseJson(raw) {
+  try {
+    const v = JSON.parse(raw);
+    return v && typeof v === 'object' ? v : null;
+  } catch {}
+  try {
+    const fixed = String(raw)
+      .replace(/,\s*([}\]])/g, '$1')
+      .replace(/'/g, '"')
+      .replace(/\n/g, '\\n');
+    const v = JSON.parse(fixed);
+    return v && typeof v === 'object' ? v : null;
+  } catch {}
+  return null;
+}
+
+export function parseMemoryCall(text) {
+  const s = String(text ?? '');
+
+  const validate = (name, args) => {
+    const a = args && typeof args === 'object' ? args : {};
+    if (name === 'recall') {
+      const t = String(a.topic || a.name || '').trim();
+      return t ? { name, args: { topic: t } } : null;
+    }
+    if (name === 'remember') {
+      const t = String(a.text || '').trim();
+      if (!t) return null;
+      const w = Number(a.weight);
+      const args = { topic: String(a.topic || 'notes').trim(), text: t };
+      if (Number.isFinite(w) && w >= 1 && w <= 5) args.weight = Math.round(w);
+      return { name, args };
+    }
+    if (name === 'forget') {
+      const q = String(a.query || a.text || '').trim();
+      return q ? { name, args: { query: q } } : null;
+    }
+    return null;
+  };
+
+  const tagged = /\[TOOL\]\s*(\{[\s\S]*?\})\s*$/m.exec(s) || /\[TOOL\]\s*(\{[\s\S]*?\})/m.exec(s);
+  if (tagged) {
+    const obj = tryParseJson(tagged[1]);
+    if (obj && typeof obj.name === 'string' && MEMORY_TOOLS.has(obj.name)) {
+      return validate(obj.name, obj.args);
+    }
+  }
+
+  const loose = /\[\s*(remember|recall|forget)\s*\]\s*(\{[\s\S]*?\})?/i.exec(s);
+  if (loose) {
+    const name = loose[1].toLowerCase();
+    const obj = loose[2] ? tryParseJson(loose[2]) : null;
+    return validate(name, obj);
+  }
+
+  return null;
+}
 
 function emptySections() {
   const s = {};
@@ -291,23 +376,56 @@ export class ChatDO {
       }
     }
 
-    const recallTopic = this.pickRecallTopic(content);
-    if (recallTopic) {
-      await writeTopic(this.state.storage, key, recallTopic, {});
+    let mem = { block: '', loaded: [], hasMemory: false };
+    try {
+      mem = await buildMemoryContext(this.state.storage, key, content, { budget: 3200 });
+    } catch (e) {
+      this.logger.warn(`记忆加载跳过: ${e.message}`);
     }
-
-    const mem = await memoryContext(this.state.storage, key, content, { maxTopics: 3, budget: 3000 });
     const msgs = this.buildMessages(session, systemPrompt, hasImage ? userMessage : null, mem);
 
     let lastErr = null;
     for (const provider of usable) {
       try {
-        const raw = await this.chatTurn(provider, msgs, { hasImage });
-        if (!raw) throw new Error('AI 返回空内容');
+        let convo = msgs;
+        let raw = '';
+        let usedMemory = false;
 
-        await this.absorbMemory(key, raw);
+        for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+          raw = await this.chatTurn(provider, convo, { hasImage: hasImage && round === 0 });
+          if (!raw) throw new Error('AI 返回空内容');
 
-        const result = { text: stripMemoryMarkers(raw) };
+          const call = parseMemoryCall(raw);
+          if (!call) break;
+
+          usedMemory = true;
+          const outcome = await this.runMemoryTool(key, call);
+          convo = convo.concat([
+            { role: 'assistant', content: stripTrailingMarkerNoise(raw) || '（处理一下）' },
+            { role: 'system', content: outcome.result },
+            { role: 'user', content: outcome.next },
+          ]);
+        }
+
+        let text = stripTrailingMarkerNoise(raw);
+        if (needsFollowup(text)) {
+          const fixConvo = convo.concat([
+            { role: 'assistant', content: text || '（我刚才想说点什么）' },
+            {
+              role: 'system',
+              content:
+                '你上一句没说完就断了。现在直接给用户一句完整、自然的话，不要再提「翻记忆」「查一下」这类过程。',
+            },
+            { role: 'user', content: '接着说。' },
+          ]);
+          const fixed = await this.chatTurn(provider, fixConvo, { hasImage: false });
+          if (fixed) text = stripTrailingMarkerNoise(fixed) || text;
+        }
+
+        const toolReply = findToolCall(raw);
+        const result = { text };
+        if (toolReply) result.toolText = toolReply;
+        if (usedMemory) result.usedMemory = true;
         if (this.shouldCompact(session, systemPrompt, Date.now(), contextWindow)) {
           await this.compact(key, session, provider);
           result.compacted = true;
@@ -327,23 +445,45 @@ export class ChatDO {
     return { error: `全部 AI 调用失败：${lastErr ? lastErr.message : '未知原因'}` };
   }
 
-  pickRecallTopic(text) {
-    const m = /\[RECALL\]\s*([^\n\]]+)/i.exec(String(text || ''));
-    if (!m) return '';
-    return sanitizeTopic(m[1]);
-  }
-
-  async absorbMemory(key, rawText) {
-    const items = parseMemoryMarkers(rawText);
-    if (!items.length) return;
-    for (const it of items) {
-      try {
-        await writeTopic(this.state.storage, key, it.topic, { line: it.line });
-      } catch (e) {
-        this.logger.warn(`remember failed ${it.topic}: ${e.message}`);
+  async runMemoryTool(key, call) {
+    try {
+      if (call.name === 'recall') {
+        const got = await recall(this.state.storage, key, call.args.topic, { budget: 3500 });
+        if (got.found) {
+          return {
+            result: got.block,
+            next: '这是你查到的记忆。基于它回答用户，不要再提查记忆的过程。',
+          };
+        }
+        return {
+          result: '（没有找到对应的记忆卡片）',
+          next: '你没查到相关内容。直接根据已知信息回答，或如实说想不起来了，不要再查一次。',
+        };
       }
+
+      if (call.name === 'remember') {
+        const r = await rememberFact(this.state.storage, key, call.args.topic, call.args.text);
+        this.logger.info(`remember ${r.topic}: changed=${r.changed} replaced=${r.replaced || 0}`);
+        const note = r.replaced ? `已记住，并替换了旧的同类信息（${r.topic}）` : r.changed ? `已记住（${r.topic}）` : `这条已经记过了（${r.topic}）`;
+        return {
+          result: note,
+          next: '记忆已保存。接着正常回复用户，不要提「已记住」这个动作。',
+        };
+      }
+
+      if (call.name === 'forget') {
+        const r = await forgetFacts(this.state.storage, key, call.args.query);
+        return {
+          result: r.removed ? `已删除 ${r.removed} 条相关记忆` : '没有找到匹配的记忆',
+          next: '接着正常回复用户。',
+        };
+      }
+
+      return { result: `不支持的操作 ${call.name}`, next: '接着正常回复用户。' };
+    } catch (e) {
+      this.logger.warn(`memory tool failed: ${e.message}`);
+      return { result: `记忆操作失败：${e.message}`, next: '别纠结工具，直接回复用户。' };
     }
-    this.logger.info(`saved ${items.length} memories: ${items.map((i) => i.topic).join(',')}`);
   }
 
   buildMessages(session, systemPrompt, imageMessage, mem) {
@@ -382,9 +522,8 @@ export class ChatDO {
     if (!key) return { error: 'missing key' };
     const text = String(body.text || '').trim().slice(0, 400);
     if (!text) return { error: 'empty fact' };
-    const topic = sanitizeTopic(body.topic) || 'notes';
-    const r = await writeTopic(this.state.storage, key, topic, { line: text });
-    return { ok: true, added: !!r.changed, topic };
+    const r = await rememberFact(this.state.storage, key, body.topic || 'notes', text);
+    return { ok: true, added: !!r.changed, topic: r.topic };
   }
 
   async inspect(body) {

@@ -1,5 +1,5 @@
 import { SESSION_TTL_MS, CHAT_LOG_MAX_ROWS } from './constants.js';
-import { encryptText, decryptText, isEncrypted, keyFingerprint, maskId } from './utils/crypto.js';
+import { encryptText, decryptText, isEncrypted, keyFingerprint, userDirId } from './utils/crypto.js';
 
 export const CONFIG_FIELDS = {
   appId: { type: 'string', max: 64 },
@@ -173,13 +173,13 @@ async function scrubChatLogIds(env) {
     if (row.scope_id && row.scope_id.length > 20) {
       stmts.push(
         env.DB.prepare('UPDATE chat_log SET scope_id = ?1 WHERE scope_id = ?2')
-          .bind(await maskId(row.scope_id), row.scope_id)
+          .bind(await userDirId(row.scope_id), row.scope_id)
       );
     }
     if (row.user_id && row.user_id.length > 20) {
       stmts.push(
         env.DB.prepare('UPDATE chat_log SET user_id = ?1 WHERE user_id = ?2')
-          .bind(await maskId(row.user_id), row.user_id)
+          .bind(await userDirId(row.user_id), row.user_id)
       );
     }
   }
@@ -654,8 +654,8 @@ export async function purgeExpiredSessions(env) {
 
 export async function addChatLog(env, entry) {  const isSystem = entry.kind === 'system';
   const [scopeKey, userKey] = await Promise.all([
-    isSystem ? 'system' : maskId(entry.scopeId),
-    isSystem ? '' : maskId(entry.userId),
+    isSystem ? 'system' : userDirId(entry.scopeId),
+    isSystem ? '' : userDirId(entry.userId),
   ]);
 
   await env.DB.prepare(
@@ -880,7 +880,7 @@ export async function removeGroup(env, openid, botId) {
   const bid = botId || NO_BOT;
   const res = await env.DB.prepare('DELETE FROM groups WHERE openid = ?1').bind(id).run();
   let logs = 0;
-  const scope = await maskId(id);
+  const scope = await userDirId(id);
   if (scope) {
     const r = await env.DB.prepare('DELETE FROM chat_log WHERE bot_id = ?1 AND scope_id = ?2')
       .bind(bid, scope)
@@ -1058,33 +1058,43 @@ export async function purgeGroupScopes(env, botId, groupOpenid) {
   const bid = botId || NO_BOT;
   const gid = String(groupOpenid || '').trim();
   if (!gid) return { scopes: [], workspace: 0, sandbox: 0 };
-  const prefix = `bot:${bid}:group:${gid}:u:`;
-  let scopes = [];
-  try {
-    const { results } = await env.DB.prepare(
-      'SELECT scope FROM workspaces WHERE bot_id = ?1 AND scope LIKE ?2'
-    )
-      .bind(bid, prefix + '%')
-      .all();
-    scopes = (results || []).map((r) => r.scope);
-  } catch {
-    scopes = [];
-  }
+
+  const belongs = (scope) => groupIdFromScope(scope) === gid;
+
+  const pick = async (sql) => {
+    try {
+      const { results } = await env.DB.prepare(sql).bind(bid).all();
+      return (results || []).map((r) => r.scope).filter(belongs);
+    } catch {
+      return [];
+    }
+  };
+
+  const wsScopes = await pick('SELECT scope FROM workspaces WHERE bot_id = ?1');
+  const boxScopes = await pick('SELECT scope FROM sandboxes WHERE bot_id = ?1');
+
   let workspace = 0;
+  for (const scope of wsScopes) {
+    try {
+      const r = await env.DB.prepare('DELETE FROM workspaces WHERE scope = ?1 AND bot_id = ?2')
+        .bind(scope, bid)
+        .run();
+      workspace += r.meta?.changes ?? 0;
+    } catch {}
+  }
+
   let sandbox = 0;
-  try {
-    const r = await env.DB.prepare('DELETE FROM workspaces WHERE bot_id = ?1 AND scope LIKE ?2')
-      .bind(bid, prefix + '%')
-      .run();
-    workspace = r.meta?.changes ?? 0;
-  } catch {}
-  try {
-    const r = await env.DB.prepare('DELETE FROM sandboxes WHERE bot_id = ?1 AND scope LIKE ?2')
-      .bind(bid, prefix + '%')
-      .run();
-    sandbox = r.meta?.changes ?? 0;
-  } catch {}
-  return { scopes, workspace, sandbox };
+  for (const scope of boxScopes) {
+    try {
+      const r = await env.DB.prepare('DELETE FROM sandboxes WHERE scope = ?1 AND bot_id = ?2')
+        .bind(scope, bid)
+        .run();
+      sandbox += r.meta?.changes ?? 0;
+    } catch {}
+  }
+
+  const all = [...new Set([...wsScopes, ...boxScopes])];
+  return { scopes: all, workspace, sandbox };
 }
 
 export function botIdFromScope(scope) {

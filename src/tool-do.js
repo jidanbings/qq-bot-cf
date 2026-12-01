@@ -256,7 +256,9 @@ export class ToolEngine {
     const atMs = parseModelInstant(atRaw);
     if (!atMs) throw new Error('提醒时间要传 ISO 格式，如 2026-12-19T10:00:00+08:00');
     if (atMs <= Date.now() - 60000) throw new Error('这个时间已经过去了');
-    const key = ctx.isC2C ? `c2c:${ctx.scopeId}` : `group:${ctx.scopeId}`;
+    const key = ctx.isC2C
+      ? `bot:${ctx.botId}:c2c:${ctx.userId || ctx.scopeId}`
+      : `bot:${ctx.botId}:group:${ctx.scopeId}:u:${ctx.userId || 'unknown'}`;
     const dueIso = new Date(atMs).toISOString();
     await addReminder(this.env, {
       scopeKey: key,

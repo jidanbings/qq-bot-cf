@@ -25,11 +25,11 @@ export function isEncrypted(value) {
   return typeof value === 'string' && value.startsWith(PREFIX);
 }
 
-export async function maskId(value) {
-  const text = String(value ?? '');
+export async function userDirId(openid) {
+  const text = String(openid ?? '').trim();
   if (!text) return '';
-  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(`qqbot-mask:v1:${text}`));
-  return [...new Uint8Array(digest).slice(0, 4)]
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(`qqbot-dir:v1:${text}`));
+  return [...new Uint8Array(digest).slice(0, 8)]
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
 }

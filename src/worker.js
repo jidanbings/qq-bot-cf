@@ -53,7 +53,7 @@ import {
 } from './db.js';
 import { APP_VERSION, COOKIE_NAME, LOGIN_LIMIT, API_LIMIT } from './constants.js';
 import { hitRateLimit, resetRateLimit } from './utils/rate-limit.js';
-import { maskId, decryptText } from './utils/crypto.js';
+import { decryptText, userDirId } from './utils/crypto.js';
 import { fetchModelList } from './utils/models.js';
 import {
   HttpError,
@@ -815,7 +815,7 @@ async function handleApi(request, env, url) {
         for (const row of rows) {
           items.push({
             openid: row.openid,
-            masked: await maskId(row.openid),
+            masked: await userDirId(row.openid),
             source: row.source === 'manual' ? 'manual' : 'auto',
             addedAt: row.added_at,
             lastSeen: row.last_seen,
@@ -1113,7 +1113,7 @@ async function handleApi(request, env, url) {
       for (const r of rows) {
         items.push({
           scope: r.scope,
-          scopeMasked: await maskId(r.scope),
+          scopeMasked: await userDirId(r.scope),
           kind: r.kind,
           runs: r.runs,
           files: r.files,
@@ -1132,7 +1132,7 @@ async function handleApi(request, env, url) {
       const stub = env.AIDO.get(env.AIDO.idFromName(scope));
       const res = await stub.fetch('https://aido/state', { method: 'POST', body: '{}' });
       const state = await res.json();
-      return jsonResult({ scopeMasked: await maskId(scope), ...state });
+      return jsonResult({ scopeMasked: await userDirId(scope), ...state });
     }
 
     case '/api/sandboxes/clear': {
@@ -1159,7 +1159,7 @@ async function handleApi(request, env, url) {
         body: JSON.stringify({ key: chatKey }),
       });
       const state = await res.json();
-      return jsonResult({ scope, chatKey, scopeMasked: await maskId(scope), ...state });
+      return jsonResult({ scope, chatKey, scopeMasked: await userDirId(scope), ...state });
     }
 
     case '/api/memory/clear': {
@@ -1183,7 +1183,7 @@ async function handleApi(request, env, url) {
       for (const r of rows) {
         items.push({
           scope: r.scope,
-          scopeMasked: await maskId(r.scope),
+          scopeMasked: await userDirId(r.scope),
           kind: r.kind,
           runs: r.runs,
           tasks: r.tasks,
@@ -1200,10 +1200,31 @@ async function handleApi(request, env, url) {
       const body = await readJson(request);
       const scope = assertScope(body?.scope);
       if (!env.WORK) throw new HttpError(503, 'no_workspace', '工作区未绑定（需要 WORK 绑定）');
-      const stub = env.WORK.get(env.WORK.idFromName(scope));
-      const res = await stub.fetch('https://ws/state', { method: 'POST', body: '{}' });
-      const state = await res.json();
-      return jsonResult({ scopeMasked: await maskId(scope), ...state });
+
+      const workStub = env.WORK.get(env.WORK.idFromName(scope));
+      const workRes = await workStub.fetch('https://ws/state', { method: 'POST', body: '{}' });
+      const work = await workRes.json();
+
+      let sandboxFiles = [];
+      let sandboxUpdatedAt = 0;
+      if (env.AIDO) {
+        try {
+          const aiStub = env.AIDO.get(env.AIDO.idFromName(scope));
+          const aiRes = await aiStub.fetch('https://aido/state', { method: 'POST', body: '{}' });
+          const ai = await aiRes.json();
+          sandboxFiles = Array.isArray(ai.files) ? ai.files : [];
+          sandboxUpdatedAt = Number(ai.updatedAt) || 0;
+        } catch (e) {
+          console.warn('workspaces/detail: 读沙箱失败', redact(String((e && e.message) || e)));
+        }
+      }
+
+      return jsonResult({
+        scopeMasked: await userDirId(scope),
+        ...work,
+        files: sandboxFiles,
+        sandboxUpdatedAt,
+      });
     }
 
     case '/api/workspaces/clear': {
@@ -1254,7 +1275,7 @@ async function handleApi(request, env, url) {
             dueAt: r.due_at,
             text: r.text,
             isC2C: !!r.is_c2c,
-            scopeMasked: await maskId(r.scope_id),
+            scopeMasked: await userDirId(r.scope_id),
             repeatRule: r.repeat_rule || null,
             status: r.status,
             createdAt: r.created_at,

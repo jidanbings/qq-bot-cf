@@ -28,7 +28,7 @@ import {
 } from './constants.js';
 import { Logger } from './utils/logger.js';
 import { withRetry, createExponentialBackoff } from './utils/retry.js';
-import { maskId } from './utils/crypto.js';
+import { userDirId } from './utils/crypto.js';
 import { cfChatProvider, cfText, cfImage, cfTts, CF_MODELS, providerChat } from './utils/workers-ai.js';
 
 const reconnectDelay = createExponentialBackoff();
@@ -1800,7 +1800,7 @@ export class QQBotDO {
                 body: JSON.stringify({
                   name,
                   content: r.full || fileText,
-                  owner: await maskId(userId || scopeId),
+                  owner: await userDirId(userId || scopeId),
                   scope: this.ownerKey({ isC2C, scopeId, userId }),
                   kind: isC2C ? 'c2c' : 'group',
                 }),
@@ -2217,11 +2217,11 @@ export class QQBotDO {
           return;
         }
         if (!out || out.error) throw new Error((out && out.error) || 'ChatDO 无响应');
-        const text = stripMentions(out.text);
+        const full = out.toolText ? `${out.text || ''}\n${out.toolText}` : out.text || '';
+        const text = stripMentions(full);
         const clean = /^@\S+\s+/.test(text) ? text.replace(/^@\S+\s+/, '') : text;
-        let stripped = stripIdentityMarks(stripToolRecords(clean));
-        if (!stripped) throw new Error('AI 只返回了内部记录');
-        reply = stripped;
+        reply = stripIdentityMarks(stripToolRecords(clean));
+        if (!reply && !out.toolText) throw new Error('AI 返回空内容');
         used = out.provider;
       } catch (e) {
         aiErr = e;
@@ -2281,9 +2281,9 @@ export class QQBotDO {
           const text = stripMentions(rawText);
           const clean = /^@\S+\s+/.test(text) ? text.replace(/^@\S+\s+/, '') : text;
           if (!clean) throw new Error('AI 返回空内容');
-          let stripped = stripIdentityMarks(stripToolRecords(clean));
-          if (!stripped) throw new Error('AI 只返回了内部记录');
-          reply = stripped;
+          const kept = stripIdentityMarks(stripToolRecords(clean));
+          if (!kept && !clean.includes('[TOOL]')) throw new Error('AI 返回空内容');
+          reply = kept;
           used = provider;
           break;
         } catch (e) {
@@ -2416,7 +2416,7 @@ export class QQBotDO {
           body: JSON.stringify({
             scope: key,
             kind: isC2C ? 'c2c' : 'group',
-            owner: await maskId(userId || scopeId),
+            owner: await userDirId(userId || scopeId),
             lastTask,
           }),
         });
@@ -2442,30 +2442,37 @@ export class QQBotDO {
       : '\n\n【注意】你没有生图能力，也没有图片生成工具。当用户要求画图时，如实说明「需要先在后台配置生图模型才能画」，绝对不要假装已经生成图片或说「生成好了」。';
     const toolHint =
       this.config.toolCalling !== '0'
-        ? '\n\n【工具调用】当用户要你「做事」而不只是聊天时，在回复的最后单独一行输出一个工具调用（格式固定，不要放进代码块）：' +
-          '\n[TOOL]{"name":"工具名","args":{...}}' +
-          '\n可用工具：' +
-          '\n- image：{"prompt":"画面描述"} —— 画图 / 生成图片' +
-          '\n- meme：{"name":"梗图名"} —— 发一张内置梗图（名字只能从下面的梗图清单里选）' +
-          '\n- voice：{"text":"要说的话"} —— 用语音说出来（内置 TTS，用户明确要语音或简单问候时用）' +
-          '\n- file：{"path":"index.html"} —— 把沙箱里的文件作为附件发给用户（文件必须已在你的工作区里）' +
-          '\n- sandbox：{"task":"要完成的完整任务"} —— 在用户的私有工作区里干活：写长文、生成文件、多步整理；任务完成后文件会自动发给用户' +
-          '\n- remind：{"at":"ISO 时间","text":"提醒内容","repeat":"daily 或 weekly:1~7，一次性不填"} —— 定时提醒。' +
-          '**时间由你自己算好再传**：把用户说的任何时间说法（相对时长、日期、星期）换算成具体的 ISO 时间（东八区），' +
-          '今天是 ' +
+        ? '\n\n【工具调用】用户要你「做事」而不只是聊天时，在回复最后单独一行写工具调用。' +
+          '格式固定：先写 [TOOL] 这四个字符，紧接着一个 JSON 对象，对象里必须有 name 和 args 两个字段。' +
+          '\n可用工具（照抄下面的完整写法，只改里面的值）：' +
+          '\n[TOOL]{"name":"image","args":{"prompt":"画面描述"}}' +
+          '\n[TOOL]{"name":"meme","args":{"name":"梗图名"}}' +
+          '\n[TOOL]{"name":"voice","args":{"text":"要说的话"}}' +
+          '\n[TOOL]{"name":"file","args":{"path":"index.html"}}' +
+          '\n[TOOL]{"name":"sandbox","args":{"task":"要完成的完整任务"}}' +
+          '\n[TOOL]{"name":"remind","args":{"at":"2026-12-31T21:00:00+08:00","text":"提醒内容"}}' +
+          '\n[TOOL]{"name":"remind","args":{"at":"2026-12-31T08:00:00+08:00","text":"提醒内容","repeat":"daily"}}' +
+          '\n[TOOL]{"name":"group_info","args":{}}' +
+          '\n[TOOL]{"name":"group_state","args":{}}' +
+          '\n[TOOL]{"name":"mute_state","args":{}}' +
+          '\n[TOOL]{"name":"mute_member","args":{"memberOpenid":"xx","minutes":10}}' +
+          '\n[TOOL]{"name":"unmute_member","args":{"memberOpenid":"xx"}}' +
+          '\n[TOOL]{"name":"kick_member","args":{"memberOpenid":"xx"}}' +
+          '\n[TOOL]{"name":"join_approve","args":{"memberOpenid":"xx","approve":"approve","reason":"可选"}}' +
+          '\n工具说明：' +
+          'image 画图；meme 发内置梗图（名字只能从下面的清单里选）；voice 用语音说出；' +
+          'file 把工作区里的文件发出去；sandbox 在私有工作区里写长文或生成文件；' +
+          'remind 定时提醒，时间必须自己换算成 ISO 格式（东八区），今天是 ' +
           new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10) +
-          '。不要原样传用户的时间说法，代码不会替你换算。' +
-          '\n- group_info：{} —— 查本群资料（仅群聊）' +
-          '\n- group_state：{} —— 查机器人在本群的状态（仅群聊）' +
-          '\n- mute_state：{} —— 查本群禁言状态（仅群聊）' +
-          '\n- mute_member：{"memberOpenid":"xx","minutes":10} —— 禁言成员（仅群管理，1~43200 分钟）' +
-          '\n- unmute_member：{"memberOpenid":"xx"} —— 解除禁言（仅群管理）' +
-          '\n- kick_member：{"memberOpenid":"xx"} —— 把成员移出群（仅群管理，需二次确认）' +
-          '\n- join_approve：{"memberOpenid":"xx","approve":"approve|decline","reason":"可选"} —— 审批入群申请（仅群管理）' +
-          '\n注意：mute_member / unmute_member / kick_member / join_approve 只有群主和管理员能用；' +
-          '你不是管理员或对方权限不够时会被系统拒绝，如实把拒绝原因告诉用户即可，不要反复重试。' +
-          '用户只是让你「禁言某人」但没给 openid 时，先问清是谁，不要编造 openid。' +
-          '\n规则：一次只调用一个工具；调用工具时不要写寒暄、确认或解释（系统会用工具结果自动回复用户）；**image / meme 这两个工具可以在工具行后面再写一句话**（作为配图文案，会跟在图片后面发出去），其它工具不要附加文字；能直接回答的问题不要调用工具；不要编造工具的执行结果；用户没有明确要求时不要调用工具。'
+          '；group_info / group_state / mute_state 查群资料、机器人群内状态、禁言状态（仅群聊）；' +
+          'mute_member / unmute_member / kick_member / join_approve 是群管理操作，' +
+          '只有群主和管理员能用，不是管理员会被系统拒绝，如实转告用户即可，不要反复重试；' +
+          '用户要求禁言但没给 openid 时先问清是谁，不要编造。' +
+          '\n规则：一次只调用一个工具；不要写寒暄、确认或解释（系统会用工具结果回复用户）；' +
+          'image 和 meme 可以在工具行前面写一句话作为配图文案，其它工具不要附加文字；' +
+          '能直接回答的不要调用工具；不要编造工具结果；用户没明确要求时不要调用工具。' +
+          '\n记住：标记永远是 [TOOL]，不能写成 [meme]、[remind]、[image] 这种形式；' +
+          'name 和 args 两层都不能省。'
         : '';
     const memes = this.memesCache || [];
     const memeHint = memes.length
@@ -2974,7 +2981,7 @@ export class QQBotDO {
       task: arg,
       scope: key,
       kind: isC2C ? 'c2c' : 'group',
-      owner: await maskId(userId || scopeId),
+      owner: await userDirId(userId || scopeId),
       systemPrompt: this.config.systemPrompt || '你是一个靠谱、务实的 QQ 机器人助手。',
       providers,
     });
@@ -4402,10 +4409,13 @@ export class QQBotDO {
 
   reminderOwnerOpenid(scopeKey) {
     const s = String(scopeKey || '');
-    const m = /^group:[^:]+:u:([^:]+)$/.exec(s);
-    if (m) return m[1];
-    const c = /^c2c:(.+)$/.exec(s);
-    if (c) return c[1];
+    const parts = s.split(':');
+    for (let i = 0; i + 1 < parts.length; i++) {
+      if (parts[i] === 'u') return parts[i + 1];
+    }
+    for (let i = 0; i + 1 < parts.length; i++) {
+      if (parts[i] === 'c2c') return parts[i + 1];
+    }
     return '';
   }
 
@@ -4767,7 +4777,7 @@ export class QQBotDO {
         const repeatRule = repeat || null;
         const dueIso = new Date(dueMs).toISOString();
         await addReminder(this.env, {
-          scopeKey: key,
+          scopeKey: this.ownerKey({ isC2C, scopeId, userId }),
           isC2C,
           scopeId,
           dueAt: dueIso,
