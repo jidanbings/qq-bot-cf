@@ -846,9 +846,9 @@ async function handleApi(request, env, url) {
       const result = await removeGroup(env, openid, groupBotId);
       const purged = await purgeGroupScopes(env, groupBotId, openid);
       for (const sc of purged.scopes) {
-        if (env.WORK || env.WORKSPACE) {
+        if (env.WORK) {
           try {
-            const ws = (env.WORK || env.WORKSPACE).get((env.WORK || env.WORKSPACE).idFromName(sc));
+            const ws = env.WORK.get(env.WORK.idFromName(sc));
             await ws.fetch('https://ws/reset', { method: 'POST', body: '{}' });
           } catch {}
         }
@@ -1199,8 +1199,8 @@ async function handleApi(request, env, url) {
       if (method !== 'POST') throw new HttpError(405, 'method_not_allowed', '请使用 POST');
       const body = await readJson(request);
       const scope = assertScope(body?.scope);
-      if (!(env.WORK || env.WORKSPACE)) throw new HttpError(503, 'no_workspace', '工作区未绑定（需要 WORKSPACE 绑定）');
-      const stub = (env.WORK || env.WORKSPACE).get((env.WORK || env.WORKSPACE).idFromName(scope));
+      if (!env.WORK) throw new HttpError(503, 'no_workspace', '工作区未绑定（需要 WORK 绑定）');
+      const stub = env.WORK.get(env.WORK.idFromName(scope));
       const res = await stub.fetch('https://ws/state', { method: 'POST', body: '{}' });
       const state = await res.json();
       return jsonResult({ scopeMasked: await maskId(scope), ...state });
@@ -1210,8 +1210,8 @@ async function handleApi(request, env, url) {
       if (method !== 'POST') throw new HttpError(405, 'method_not_allowed', '请使用 POST');
       const body = await readJson(request);
       const scope = assertScope(body?.scope);
-      if (env.WORK || env.WORKSPACE) {
-        const stub = (env.WORK || env.WORKSPACE).get((env.WORK || env.WORKSPACE).idFromName(scope));
+      if (env.WORK) {
+        const stub = env.WORK.get(env.WORK.idFromName(scope));
         await stub.fetch('https://ws/reset', { method: 'POST', body: '{}' });
       }
       await deleteWorkspace(env, scope);

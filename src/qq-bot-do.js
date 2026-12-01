@@ -11,7 +11,7 @@ import {
   upsertGroup,
   NO_BOT,
 } from './db.js';
-import { parseReminder, nextDueFrom } from './utils/reminder.js';
+import { nextDueFrom, parseModelInstant } from './utils/reminder.js';
 import { normalizeFaceTags } from './utils/qq-face.js';
 import { applyMp3Gain } from './utils/mp3-gain.js';
 import { providerSupportsVision } from './utils/vision.js';
@@ -2107,32 +2107,6 @@ export class QQBotDO {
       return;
     }
 
-    const reminderIntent = parseReminder(userText || content);
-    if (reminderIntent) {
-      await addReminder(this.env, {
-        scopeKey: key,
-        isC2C,
-        scopeId,
-        dueAt: reminderIntent.dueAt,
-        text: reminderIntent.text,
-        repeatRule: reminderIntent.repeatRule,
-        botId: this.botId(),
-      });
-      const whenText =
-        reminderIntent.whenText ||
-        new Date(reminderIntent.dueAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
-      const warn = isC2C ? '' : await this.proactiveWarning(scopeId);
-      await this.scheduleNextAlarm().catch(() => {});
-      await this.sendReply({
-        isC2C,
-        scopeId,
-        content: `⏰ 好的，${whenText}提醒你：${reminderIntent.text}${reminderIntent.repeatRule ? '（以后按这个时间重复提醒）' : ''}${warn}`,
-        msgId,
-      });
-      this.logSystem(`新增定时提醒：${reminderIntent.text.slice(0, 60)} @ ${reminderIntent.dueAt}`);
-      return;
-    }
-
     if (isC2C && msgId) this.state.waitUntil(this.sendTyping({ scopeId, msgId }));
 
     let providers = this.chatProviders();
@@ -2142,7 +2116,7 @@ export class QQBotDO {
     }
 
     const historyLimit = Number(this.config.historyLimit) || 10;
-    const chatDoNs = this.env && (this.env.CHAT || this.env.AI_WORKER);
+    const chatDoNs = this.env && (this.env.CHAT);
     const useAiDo = !!chatDoNs;
     let session = await this.loadSession(key);
     if (!session) {
@@ -2476,7 +2450,11 @@ export class QQBotDO {
           '\n- voice：{"text":"要说的话"} —— 用语音说出来（内置 TTS，用户明确要语音或简单问候时用）' +
           '\n- file：{"path":"index.html"} —— 把沙箱里的文件作为附件发给用户（文件必须已在你的工作区里）' +
           '\n- sandbox：{"task":"要完成的完整任务"} —— 在用户的私有工作区里干活：写长文、生成文件、多步整理；任务完成后文件会自动发给用户' +
-          '\n- remind：{"when":"明天 8:30 / 10分钟后 / 每天 8:00 / 每周一 9:00","text":"提醒内容"} —— 定时提醒' +
+          '\n- remind：{"at":"ISO 时间","text":"提醒内容","repeat":"daily 或 weekly:1~7，一次性不填"} —— 定时提醒。' +
+          '**时间由你自己算好再传**：把用户说的任何时间说法（相对时长、日期、星期）换算成具体的 ISO 时间（东八区），' +
+          '今天是 ' +
+          new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10) +
+          '。不要原样传用户的时间说法，代码不会替你换算。' +
           '\n- group_info：{} —— 查本群资料（仅群聊）' +
           '\n- group_state：{} —— 查机器人在本群的状态（仅群聊）' +
           '\n- mute_state：{} —— 查本群禁言状态（仅群聊）' +
@@ -2844,7 +2822,7 @@ export class QQBotDO {
   }
 
   async execToolDo(tool, args, { isC2C, scopeId, msgId, caption, userId }) {
-    const ns = this.env && (this.env.WORK || this.env.TOOL);
+    const ns = this.env && (this.env.WORK);
     if (!ns || typeof ns.idFromName !== 'function') return null;
     if (!isC2C && !msgId) {
       return { ok: false, note: '被动回复窗口已过（群消息 5 分钟），不再主动发到群里' };
@@ -3102,12 +3080,12 @@ export class QQBotDO {
   }
 
   async handleWorkspaceCommand({ isC2C, scopeId, msgId, content, userId }) {
-    const ns = this.env && (this.env.WORK || this.env.WORKSPACE);
+    const ns = this.env && (this.env.WORK);
     if (!ns || typeof ns.idFromName !== 'function') {
       await this.sendReply({
         isC2C,
         scopeId,
-        content: '工作区还没启用（缺 WORKSPACE 绑定），等新版部署后再试。',
+        content: '工作区还没启用（缺 WORK 绑定）。',
         msgId,
       });
       return;
@@ -3192,13 +3170,13 @@ export class QQBotDO {
   }
 
   chatDoStub(key) {
-    const ns = this.env && (this.env.CHAT || this.env.AI_WORKER);
+    const ns = this.env && (this.env.CHAT);
     if (!ns || typeof ns.idFromName !== 'function') return null;
     return ns.get(ns.idFromName(key));
   }
 
   async askAiDo({ key, providers, systemPrompt, historyLimit, content, image }) {
-    const ns = this.env && (this.env.CHAT || this.env.AI_WORKER);
+    const ns = this.env && (this.env.CHAT);
     if (!ns || typeof ns.idFromName !== 'function') return null;
     const payload = JSON.stringify({ key, providers, systemPrompt, historyLimit, content, image });
     let lastErr = null;
@@ -3431,27 +3409,18 @@ export class QQBotDO {
       render_data: { label, visited_label: label, style: style || 0 },
       action: { type: 2, permission: { type: 2 }, data, enter: true, reply: true },
     });
-    const link = (label, url) => ({
-      id: `l_${Math.random().toString(36).slice(2, 9)}`,
-      render_data: { label, visited_label: label, style: 1 },
-      action: { type: 0, permission: { type: 2 }, data: url },
-    });
     const row = (btns) => ({ buttons: btns });
 
     const payload = {
       msg_type: 2,
       markdown: {
-        content:
-          '**🤖 机器人菜单**\n点一下按钮即可，指令会自动发送。群里记得先 @我 再点按钮。',
+        content: '**🤖 菜单**',
       },
       keyboard: {
         content: {
           rows: [
-            row([cmd('🖼 画一张图', '/画 ', 1), cmd('😄 来张梗图', '/梗图')]),
-            row([cmd('🗂 我的任务', '/工作 列表'), cmd('📂 我的文件', '帮我列一下我的文件')]),
-            row([cmd('⏰ 设个提醒', '帮我设个提醒：', 1), cmd('🔊 说句话', '/语音 ')]),
-            row([cmd('🧭 使用帮助', '/帮助'), cmd('↩️ 撤回上一条', '/撤回')]),
-            row([link('📖 项目主页', 'https://github.com/jidanbings/qq-bot-cf')]),
+            row([cmd('🖼 画图', '/画 ', 1), cmd('😄 梗图', '/梗图'), cmd('⏰ 提醒', '帮我设个提醒：')]),
+            row([cmd('🗂 任务', '/工作 列表'), cmd('📂 文件', '帮我列一下我的文件'), cmd('🧭 帮助', '/帮助')]),
           ],
         },
       },
@@ -3474,8 +3443,7 @@ export class QQBotDO {
         isC2C,
         scopeId,
         msgId,
-        content:
-          '🤖 机器人菜单\n· /画 描述 —— AI 生图\n· /梗图 [名字] —— 内置梗图\n· /工作 列表 —— 我的任务\n· /语音 文字 —— 合成语音\n· /帮助 —— 完整说明\n· /撤回 —— 撤回上一条',
+        content: '🤖 菜单\n· /画 描述 —— 画图\n· /梗图 [名字] —— 梗图\n· /工作 列表 —— 任务\n· /语音 文字 —— 语音\n· /帮助 —— 更多',
       });
     }
   }
@@ -4404,7 +4372,7 @@ export class QQBotDO {
   async rememberReminderInChat(openid, body) {
     const key = this.memoryKey({ isC2C: true, scopeId: openid, userId: openid });
     try {
-      const chatDoNs = this.env && (this.env.CHAT || this.env.AI_WORKER);
+      const chatDoNs = this.env && (this.env.CHAT);
       if (chatDoNs && typeof chatDoNs.idFromName === 'function') {
         const stub = chatDoNs.get(chatDoNs.idFromName(key));
         const res = await stub.fetch('https://ai-do/record', {
@@ -4721,7 +4689,7 @@ export class QQBotDO {
         return this.sendReply({ isC2C, scopeId, content: `文件发送失败：${e.message.slice(0, 60)}`, msgId });
       }
     }
-    const toolNs = this.env && this.env.TOOL;
+    const toolNs = this.env && this.env.WORK;
     if (toolNs && typeof toolNs.idFromName === 'function') {
       try {
         const out = await this.execToolDo(name, call.args || {}, {
@@ -4764,44 +4732,61 @@ export class QQBotDO {
         return sent;
       }
       if (name === 'remind') {
-        const when = String(call.args.when || '').trim();
         const text = String(call.args.text || '').trim();
-        if (!when || !text) {
+        const atRaw = String(call.args.at || '').trim();
+        const repeat = String(call.args.repeat || '').trim();
+
+        if (!text) {
           return this.sendReply({
             isC2C,
             scopeId,
-            content: '提醒需要「时间 + 内容」，比如：10 分钟后提醒我喝水',
+            content: '提醒得说清楚要提醒什么，比如：10 分钟后提醒我喝水',
             msgId,
           });
         }
-        const parsed = parseReminder(`${when} 提醒我 ${text}`);
-        if (!parsed) {
+
+        const atMs = atRaw ? parseModelInstant(atRaw) : 0;
+        if (!atMs) {
           return this.sendReply({
             isC2C,
             scopeId,
-            content: `没听懂时间「${when.slice(0, 40)}」，试试「明天 8:30」「10 分钟后」「每天 8:00」这种说法`,
+            content: '提醒需要具体时间。你算好时间再调一次，格式用 ISO（如 2026-12-19T10:00:00+08:00）。',
             msgId,
           });
         }
+        if (atMs <= Date.now() - 60000) {
+          return this.sendReply({
+            isC2C,
+            scopeId,
+            content: `${new Date(atMs).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })} 已经过去了，换个将来的时间吧`,
+            msgId,
+          });
+        }
+
+        const dueMs = atMs;
+        const repeatRule = repeat || null;
+        const dueIso = new Date(dueMs).toISOString();
         await addReminder(this.env, {
           scopeKey: key,
           isC2C,
           scopeId,
-          dueAt: parsed.dueAt,
-          text: parsed.text,
-          repeatRule: parsed.repeatRule,
+          dueAt: dueIso,
+          text,
+          repeatRule,
           botId: this.botId(),
         });
-        this.logSystem(`新增定时提醒（AI 工具）：${parsed.text.slice(0, 60)} @ ${parsed.dueAt}`);
+        this.logSystem(`新增定时提醒（AI）${text.slice(0, 60)} @ ${dueIso}`);
         await this.scheduleNextAlarm().catch(() => {});
         const warn = isC2C ? '' : await this.proactiveWarning(scopeId);
+        const show = new Date(dueMs).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
         return this.sendReply({
           isC2C,
           scopeId,
-          content: `⏰ 好的，${parsed.whenText}提醒你：${parsed.text}${parsed.repeatRule ? '（重复提醒）' : ''}${warn}`,
+          content: `⏰ 好的，${show}提醒你：${text}${repeatRule ? '（会重复提醒）' : ''}${warn}`,
           msgId,
         });
       }
+
       if (name === 'group_info') {
         if (isC2C) return this.sendReply({ isC2C, scopeId, content: '群资料只能在群里查～', msgId });
         const info = await this.qqGroupInfo(scopeId);

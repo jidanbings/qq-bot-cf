@@ -1,6 +1,6 @@
 import { addReminder, listMemes } from './db.js';
 import { applyMp3Gain } from './utils/mp3-gain.js';
-import { parseReminder } from './utils/reminder.js';
+import { parseModelInstant } from './utils/reminder.js';
 import { normalizeFaceTags } from './utils/qq-face.js';
 import { withRetry } from './utils/retry.js';
 import { cfImage, cfTts, CF_MODELS } from './utils/workers-ai.js';
@@ -249,22 +249,27 @@ export class ToolEngine {
   }
 
   async toolRemind(ctx, args) {
-    const when = String(args.when || '').trim();
     const text = String(args.text || '').trim();
-    const parsed = parseReminder(when + ' 提醒我 ' + text, Date.now());
-    if (!parsed) throw new Error('没听懂时间，试试「明天 8:30」「10分钟后」「每天 8:00」');
+    const atRaw = String(args.at || '').trim();
+    const repeat = String(args.repeat || '').trim();
+    if (!text) throw new Error('提醒要说清楚提醒什么');
+    const atMs = parseModelInstant(atRaw);
+    if (!atMs) throw new Error('提醒时间要传 ISO 格式，如 2026-12-19T10:00:00+08:00');
+    if (atMs <= Date.now() - 60000) throw new Error('这个时间已经过去了');
     const key = ctx.isC2C ? `c2c:${ctx.scopeId}` : `group:${ctx.scopeId}`;
+    const dueIso = new Date(atMs).toISOString();
     await addReminder(this.env, {
       scopeKey: key,
       isC2C: ctx.isC2C ? 1 : 0,
       scopeId: ctx.scopeId,
-      dueAt: parsed.dueAt,
-      text: parsed.text,
-      repeatRule: parsed.repeatRule,
+      dueAt: dueIso,
+      text,
+      repeatRule: repeat || null,
       botId: ctx.botId,
     });
-    await this.sendText(ctx, `⏰ 好的，${parsed.whenText}提醒你：${parsed.text}${parsed.repeatRule ? '（重复提醒）' : ''}`);
-    return { note: `已设置提醒：${parsed.text.slice(0, 40)} @ ${parsed.dueAt}` };
+    const show = new Date(atMs).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+    await this.sendText(ctx, `⏰ 好的，${show}提醒你：${text}${repeat ? '（重复提醒）' : ''}`);
+    return { note: `已设置提醒：${text.slice(0, 40)} @ ${dueIso}` };
   }
 
   async qq(ctx, path) {
